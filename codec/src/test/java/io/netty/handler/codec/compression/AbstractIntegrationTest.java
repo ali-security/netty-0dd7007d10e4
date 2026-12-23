@@ -17,12 +17,18 @@ package io.netty.handler.codec.compression;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.ResourceLeakDetector;
 import io.netty.util.internal.EmptyArrays;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIf;
 
 import java.util.Arrays;
 import java.util.Random;
@@ -180,6 +186,115 @@ public abstract class AbstractIntegrationTest {
             decompressed.release();
             in.release();
             closeChannels();
+        }
+    }
+
+    static boolean hasLeakDetector() {
+        return ResourceLeakDetector.getLevel().ordinal() > ResourceLeakDetector.Level.SIMPLE.ordinal();
+    }
+
+    @DisabledIf("hasLeakDetector")
+    @Test
+    public void testHugeDecompress() {
+        int chunkSize = 1024 * 1024;
+        int numberOfChunks = 256;
+        int memoryLimit = chunkSize * 128;
+
+        EmbeddedChannel compressChannel = createEncoder();
+        ByteBuf compressed = compressChannel.alloc().buffer();
+        for (int i = 0; i <= numberOfChunks; i++) {
+            if (i < numberOfChunks) {
+                ByteBuf in = compressChannel.alloc().buffer(chunkSize);
+                in.writeZero(chunkSize);
+                compressChannel.writeOutbound(in);
+            } else {
+                compressChannel.close();
+            }
+            while (true) {
+                ByteBuf buf = compressChannel.readOutbound();
+                if (buf == null) {
+                    break;
+                }
+                compressed.writeBytes(buf);
+                buf.release();
+            }
+        }
+
+        PooledByteBufAllocator allocator = new PooledByteBufAllocator(false);
+
+        HugeDecompressIncomingHandler endHandler = new HugeDecompressIncomingHandler(memoryLimit);
+        EmbeddedChannel decompressChannel = createDecoder();
+        decompressChannel.pipeline().addLast(endHandler);
+        decompressChannel.config().setAllocator(allocator);
+        decompressChannel.writeInbound(compressed);
+        decompressChannel.finishAndReleaseAll();
+        assertEquals((long) chunkSize * numberOfChunks, endHandler.total);
+    }
+
+    /**
+     * Decompresses a highly compressed payload (a "zip bomb") that arrives in a single read and verifies that the
+     * decoder forwards the decompressed data in bounded pieces while decoding, instead of holding all of it in
+     * memory before anything is passed on. Unlike {@link #testHugeDecompress()} this does not touch the input with
+     * leak-tracked buffers, so it also stays fast when the build runs with paranoid leak detection.
+     */
+    protected void assertDecompressionBombIsForwardedIncrementally() {
+        int chunkSize = 1024 * 1024;
+        int numberOfChunks = 64;
+        int memoryLimit = chunkSize * 32;
+
+        EmbeddedChannel compressChannel = createEncoder();
+        compressChannel.config().setAllocator(new UnpooledByteBufAllocator(false, true));
+        byte[] zeros = new byte[chunkSize];
+        ByteBuf compressed = Unpooled.buffer();
+        for (int i = 0; i <= numberOfChunks; i++) {
+            if (i < numberOfChunks) {
+                compressChannel.writeOutbound(Unpooled.wrappedBuffer(zeros));
+            } else {
+                compressChannel.close();
+            }
+            for (;;) {
+                ByteBuf buf = compressChannel.readOutbound();
+                if (buf == null) {
+                    break;
+                }
+                compressed.writeBytes(buf);
+                buf.release();
+            }
+        }
+        // Make sure the input is really tiny compared to what it decompresses to.
+        assertThat(compressed.readableBytes(), lessThan(memoryLimit / 16));
+
+        HugeDecompressIncomingHandler endHandler = new HugeDecompressIncomingHandler(memoryLimit);
+        EmbeddedChannel decompressChannel = createDecoder();
+        decompressChannel.pipeline().addLast(endHandler);
+        decompressChannel.config().setAllocator(new PooledByteBufAllocator(false));
+        try {
+            decompressChannel.writeInbound(compressed);
+        } finally {
+            decompressChannel.finishAndReleaseAll();
+        }
+        assertEquals((long) chunkSize * numberOfChunks, endHandler.total);
+    }
+
+    private static final class HugeDecompressIncomingHandler extends ChannelInboundHandlerAdapter {
+        final int memoryLimit;
+        long total;
+
+        HugeDecompressIncomingHandler(int memoryLimit) {
+            this.memoryLimit = memoryLimit;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ByteBuf buf = (ByteBuf) msg;
+            total += buf.readableBytes();
+            try {
+                PooledByteBufAllocator allocator = (PooledByteBufAllocator) ctx.alloc();
+                assertThat(allocator.metric().usedHeapMemory(), lessThan((long) memoryLimit));
+                assertThat(allocator.metric().usedDirectMemory(), lessThan((long) memoryLimit));
+            } finally {
+                buf.release();
+            }
         }
     }
 }
